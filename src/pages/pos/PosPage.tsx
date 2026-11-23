@@ -3,6 +3,7 @@ import { ShoppingCart, Search, Plus, Minus, Trash2, ReceiptText, Wallet, AlertCi
 import PosPagosProveedores from '../../components/pos/PosPagosProveedores'
 import PosVentasEnEspera from '../../components/pos/PosVentasEnEspera'
 import PosCobroTerminal from '../../components/pos/PosCobroTerminal'
+import PosVentasPendientes from '../../components/pos/PosVentasPendientes'
 import ConfirmDialog from '../../components/common/ConfirmDialog'
 import { toast } from 'react-toastify'
 import { useAuth } from '../../context/AuthContext'
@@ -15,9 +16,9 @@ import {
   saveProductosToCache, getProductosFromCache,
   saveClientesToCache, getClientesFromCache,
   saveCajaToCache, getCajaFromCache,
-  queueVenta, isRetryableError,
+  queueVenta, isRetryableError, isAuthError,
 } from '../../lib/posOfflineDB'
-import { usePosOfflineSync } from '../../hooks/usePosOfflineSync'
+import { usePosOfflineSync, VENTA_TIMEOUT_MS } from '../../hooks/usePosOfflineSync'
 
 type CartItem = {
   producto: Producto
@@ -95,7 +96,7 @@ function generateBaseQuickCode() {
 }
 
 export default function PosPage() {
-  const { user } = useAuth()
+  const { user, isAdmin, logout } = useAuth()
   const { config } = useSystemConfig()
   const SUMMARY_POLL_MS = config.posSummaryRefreshSeconds * 1000
 
@@ -115,6 +116,7 @@ export default function PosPage() {
   const [cajaLoading, setCajaLoading] = useState(true)
   const [pagosProvOpen, setPagosProvOpen] = useState(false)
   const [ventasEnEsperaOpen, setVentasEnEsperaOpen] = useState(false)
+  const [ventasPendientesOpen, setVentasPendientesOpen] = useState(false)
   const [confirmVaciarOpen, setConfirmVaciarOpen] = useState(false)
   const [cobroTerminal, setCobroTerminal] = useState<{ ventaId: number; monto: number; folio: string } | null>(null)
   const [iniciandoCobroTerminal, setIniciandoCobroTerminal] = useState(false)
@@ -351,7 +353,10 @@ export default function PosPage() {
     }
   }, [user])
 
-  const { isOnline, pendingCount, isSyncing, syncPendingVentas, refreshPendingCount } = usePosOfflineSync(loadSummary)
+  const {
+    isOnline, pendingCount, pendingVentas, isSyncing, syncPendingVentas, refreshPendingCount, descartarVenta,
+  } = usePosOfflineSync({ onSyncComplete: loadSummary, onAuthExpired: logout })
+  const rechazadasCount = pendingVentas.filter((v) => v.rechazada).length
 
   const verificarCajaAbierta = useCallback(async (showLoading = false) => {
     if (cajaRequestInFlight.current) return
@@ -629,10 +634,15 @@ export default function PosPage() {
     )
 
     void (async () => {
-      const encolarOffline = async () => {
-        await queueVenta({ folio, ventaPayload, detallePayload, movimientosPayload, creditoPayload, createdAt: getLocalISOString() })
+      // La venta nunca se pierde: si no llegó al servidor se guarda en este equipo y se reintenta
+      const encolarOffline = async (fallo?: { error: string; rechazada: boolean }) => {
+        await queueVenta({
+          folio, ventaPayload, detallePayload, movimientosPayload, creditoPayload,
+          createdAt: getLocalISOString(),
+          ...(fallo && { intentos: 1, ultimoError: fallo.error, ultimoIntento: getLocalISOString(), rechazada: fallo.rechazada }),
+        })
         void refreshPendingCount()
-        toast.info(`Sin conexión — venta en cola (${folio})`, { autoClose: 3000 })
+        if (!fallo?.rechazada) toast.info(`Sin conexión — venta en cola (${folio})`, { autoClose: 3000 })
       }
 
       if (!navigator.onLine) {
@@ -641,19 +651,30 @@ export default function PosPage() {
       }
 
       try {
-        await api.post('/ventas', {
-          ...ventaPayload,
-          detalle: detallePayload,
-          movimientos: movimientosPayload,
-          credito: creditoPayload,
-        })
+        await api.post(
+          '/ventas',
+          {
+            ...ventaPayload,
+            detalle: detallePayload,
+            movimientos: movimientosPayload,
+            credito: creditoPayload,
+          },
+          { timeoutMs: VENTA_TIMEOUT_MS, skipAuthRedirect: true },
+        )
       } catch (err) {
         // Reenviar es seguro: el backend no duplica una venta con el mismo folio
-        if (isRetryableError(err)) {
-          await encolarOffline()
+        const mensaje = (err as Error)?.message ?? 'error desconocido'
+        if (isAuthError(err)) {
+          // Primero se guarda la venta y después se cierra la sesión, para no perderla al redirigir
+          await encolarOffline({ error: mensaje, rechazada: false })
+          toast.warning(`La sesión venció. La venta ${folio} quedó guardada y se enviará al volver a iniciar sesión.`, { autoClose: false })
+          logout()
+        } else if (isRetryableError(err)) {
+          await encolarOffline({ error: mensaje, rechazada: false })
         } else {
+          await encolarOffline({ error: mensaje, rechazada: true })
           toast.error(
-            `La venta ${folio} ($${total.toFixed(2)}) NO se guardó: ${(err as Error).message ?? 'error desconocido'}. Vuelve a registrarla.`,
+            `El servidor rechazó la venta ${folio} (${total.toFixed(2)}): ${mensaje}. Quedó guardada en "Ventas pendientes" para revisarla.`,
             { autoClose: false },
           )
         }
@@ -920,12 +941,21 @@ export default function PosPage() {
             <span className="text-amber-700 hidden sm:inline">— ventas guardadas localmente.</span>
           </div>
         )}
-        {isOnline && pendingCount > 0 && (
-          <div className="flex items-center justify-between gap-3 bg-blue-50 border border-blue-200 rounded-lg px-3 py-1 text-xs">
-            <span className="text-blue-800">{pendingCount} venta{pendingCount > 1 ? 's' : ''} pendiente{pendingCount > 1 ? 's' : ''}</span>
+        {pendingCount > 0 && (
+          <div className={`flex items-center justify-between gap-3 rounded-lg px-3 py-1 text-xs border ${
+            rechazadasCount > 0 ? 'bg-red-50 border-red-200' : 'bg-blue-50 border-blue-200'
+          }`}>
             <button
-              onClick={() => void syncPendingVentas()}
-              disabled={isSyncing}
+              type="button"
+              onClick={() => setVentasPendientesOpen(true)}
+              className={`underline-offset-2 hover:underline ${rechazadasCount > 0 ? 'text-red-800' : 'text-blue-800'}`}
+            >
+              {pendingCount} venta{pendingCount > 1 ? 's' : ''} pendiente{pendingCount > 1 ? 's' : ''} de enviar
+              {rechazadasCount > 0 && ` · ${rechazadasCount} con error`}
+            </button>
+            <button
+              onClick={() => void syncPendingVentas(true)}
+              disabled={isSyncing || !isOnline}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 disabled:opacity-60"
             >
               <RefreshCw size={11} className={isSyncing ? 'animate-spin' : ''} />
@@ -1227,6 +1257,18 @@ export default function PosPage() {
           folio={cobroTerminal.folio}
           onSuccess={handleCobroTerminalSuccess}
           onClose={handleCobroTerminalClose}
+        />
+      )}
+
+      {ventasPendientesOpen && (
+        <PosVentasPendientes
+          ventas={pendingVentas}
+          isOnline={isOnline}
+          isSyncing={isSyncing}
+          puedeDescartar={isAdmin}
+          onReintentar={() => void syncPendingVentas(true)}
+          onDescartar={(localId) => void descartarVenta(localId)}
+          onClose={() => setVentasPendientesOpen(false)}
         />
       )}
 

@@ -14,6 +14,11 @@ export type PendingVenta = {
   movimientosPayload: Array<Record<string, unknown>>
   creditoPayload: Record<string, unknown> | null
   createdAt: string
+  intentos?: number
+  ultimoError?: string
+  ultimoIntento?: string
+  // El servidor la rechazó (no es falla de red): ya no se reintenta sola, se revisa a mano
+  rechazada?: boolean
 }
 
 const DB_NAME = 'pos-offline-db'
@@ -111,6 +116,16 @@ export async function removePendingVenta(localId: number): Promise<void> {
   })
 }
 
+export async function updatePendingVenta(venta: PendingVenta): Promise<void> {
+  const db = await getDB()
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('ventas_pendientes', 'readwrite')
+    tx.objectStore('ventas_pendientes').put(venta)
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+  })
+}
+
 export async function countPendingVentas(): Promise<number> {
   try {
     const db = await getDB()
@@ -145,14 +160,20 @@ export function getCajaFromCache(): { id: number; monto_apertura: number; fecha_
   }
 }
 
-// Errores en los que conviene reintentar más tarde: sin red o falla temporal del servidor
+// Errores en los que conviene reintentar más tarde: sin red, tiempo agotado o falla temporal del servidor
 export function isRetryableError(err: unknown): boolean {
   const status = (err as { status?: number })?.status
-  return isNetworkError(err) || (typeof status === 'number' && status >= 500)
+  return isNetworkError(err) || (typeof status === 'number' && (status >= 500 || status === 408 || status === 429))
+}
+
+// Sesión vencida: la venta se conserva y se reenvía en cuanto se vuelva a iniciar sesión
+export function isAuthError(err: unknown): boolean {
+  return (err as { status?: number })?.status === 401
 }
 
 export function isNetworkError(err: unknown): boolean {
   if (!navigator.onLine) return true
+  if ((err as { timeout?: boolean })?.timeout) return true
   const msg = String((err as { message?: string })?.message ?? '').toLowerCase()
   return msg.includes('failed to fetch') || msg.includes('networkerror') || msg.includes('network request failed')
 }
