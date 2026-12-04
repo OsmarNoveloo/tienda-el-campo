@@ -15,7 +15,16 @@ import {
 // la red puede regresar antes que el servidor, o la venta pudo fallar sin que el navegador
 // llegara a marcarse como desconectado.
 const RETRY_INTERVAL_MS = 30_000
+// Las que el servidor rechazó también se reintentan solas (el backend ahora completa o
+// reacomoda la venta en vez de rechazarla), pero con más espera para no saturarlo
+const RETRY_RECHAZADA_MS = 3 * 60_000
 export const VENTA_TIMEOUT_MS = 20_000
+
+function tocaReintentar(venta: PendingVenta, manual: boolean) {
+  if (manual || !venta.rechazada) return true
+  const ultimo = venta.ultimoIntento ? new Date(venta.ultimoIntento).getTime() : 0
+  return Number.isNaN(ultimo) || Date.now() - ultimo >= RETRY_RECHAZADA_MS
+}
 
 type SyncResult = 'ok' | 'retry' | 'auth' | 'rechazada'
 
@@ -83,7 +92,7 @@ export function usePosOfflineSync({ onSyncComplete, onAuthExpired }: Options = {
 
     try {
       await withSyncLock(async () => {
-        const pending = (await getPendingVentas()).filter((v) => manual || !v.rechazada)
+        const pending = (await getPendingVentas()).filter((v) => tocaReintentar(v, manual))
         if (pending.length === 0) return
 
         let synced = 0
@@ -132,7 +141,8 @@ export function usePosOfflineSync({ onSyncComplete, onAuthExpired }: Options = {
   }, [refreshPendingCount])
 
   const pendingCount = pendingVentas.length
-  const reintentables = pendingVentas.some((v) => !v.rechazada)
+  // Mientras quede cualquier venta en la cola se sigue intentando subirla
+  const reintentables = pendingCount > 0
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- carga inicial de la cola guardada en IndexedDB

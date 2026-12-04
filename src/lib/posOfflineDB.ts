@@ -17,7 +17,7 @@ export type PendingVenta = {
   intentos?: number
   ultimoError?: string
   ultimoIntento?: string
-  // El servidor la rechazó (no es falla de red): ya no se reintenta sola, se revisa a mano
+  // El servidor la rechazó (no es falla de red): se sigue reintentando sola, pero más espaciado
   rechazada?: boolean
 }
 

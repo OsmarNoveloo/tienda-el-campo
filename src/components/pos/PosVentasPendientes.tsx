@@ -88,7 +88,7 @@ export default function PosVentasPendientes({
                       <p className={`mt-1 text-xs flex items-start gap-1 ${venta.rechazada ? 'text-red-600' : 'text-amber-700'}`}>
                         <AlertCircle size={12} className="shrink-0 mt-0.5" />
                         <span className="wrap-break-word">
-                          {venta.rechazada ? 'Rechazada: ' : 'Se reintentará: '}
+                          {venta.rechazada ? 'Rechazada (se reintenta cada pocos minutos): ' : 'Se reintentará: '}
                           {venta.ultimoError}
                         </span>
                       </p>
